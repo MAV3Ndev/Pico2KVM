@@ -13,7 +13,7 @@
 
 /* Unix time of the firmware build. Used as the time() base for
  * certificate notBefore/notAfter checks (the Pico has no RTC). */
-#define PICO2KVM_BUILD_EPOCH @BUILD_EPOCH@
+#include "build_epoch.h"
 
 /* Optional pairing code mixed into the E2E HKDF salt; "" = legacy zero
  * salt (pairing check disabled). */

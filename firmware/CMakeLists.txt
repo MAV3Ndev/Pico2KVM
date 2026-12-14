@@ -32,12 +32,21 @@ file(READ ${CMAKE_CURRENT_LIST_DIR}/gtsr4.pem CA_PEM)
 string(REPLACE "\r\n" "\n" CA_PEM "${CA_PEM}")
 string(REPLACE "\n" "\\n\" \\\n\"" CA_PEM "${CA_PEM}")
 
-# Build timestamp: provides a plausible wall-clock base for time() so TLS
-# certificate notBefore/notAfter checks work without an RTC.
+# Configure-time epoch is useful for the first build. A phony target below
+# refreshes it on every build so an old CMake cache cannot leave TLS
+# certificate validation anchored before the server certificate's notBefore.
 string(TIMESTAMP BUILD_EPOCH "%s" UTC)
-
+set(BUILD_EPOCH_HEADER ${CMAKE_CURRENT_BINARY_DIR}/generated/build_epoch.h)
+file(WRITE ${BUILD_EPOCH_HEADER}
+     "#pragma once\n#define PICO2KVM_BUILD_EPOCH ${BUILD_EPOCH}\n")
 configure_file(${CMAKE_CURRENT_LIST_DIR}/config.h.in
                ${CMAKE_CURRENT_BINARY_DIR}/generated/config.h @ONLY)
+
+add_custom_target(refresh_build_epoch
+  COMMAND ${CMAKE_COMMAND} -DOUTPUT=${BUILD_EPOCH_HEADER}
+          -P ${CMAKE_CURRENT_LIST_DIR}/update_build_epoch.cmake
+  BYPRODUCTS ${BUILD_EPOCH_HEADER}
+  VERBATIM)
 
 # Generate the static device ECDH key (firmware/device_key.h) once. The
 # script is idempotent: an existing device_key.h is never overwritten.
@@ -56,6 +65,7 @@ if (NOT gen_key_result EQUAL 0)
 endif()
 
 add_executable(pico2kvm main.c ws_client.c e2e.c usb_descriptors.c)
+add_dependencies(pico2kvm refresh_build_epoch)
 target_include_directories(pico2kvm PRIVATE ${CMAKE_CURRENT_LIST_DIR}
                                       ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(pico2kvm pico_stdlib tinyusb_device tinyusb_board
