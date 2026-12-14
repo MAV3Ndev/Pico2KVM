@@ -10,6 +10,7 @@ export interface Env {
 const encoder = new TextEncoder();
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const MAX_FRAME = 16384;
+type SocketRole = "device" | "browser";
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), {
@@ -55,69 +56,66 @@ async function verifySession(token: string, secret: string, db?: D1Database): Pr
 }
 
 export class DeviceSession implements DurableObject {
-  private sockets = new Map<WebSocket, "device" | "browser">();
-
   constructor(private state: DurableObjectState, private env: Env) {}
+
+  private roleOf(socket: WebSocket): SocketRole | null {
+    const attachment = socket.deserializeAttachment() as { role?: unknown } | null;
+    return attachment?.role === "device" || attachment?.role === "browser"
+      ? attachment.role
+      : null;
+  }
+
+  private hasDevice(except?: WebSocket): boolean {
+    return this.state.getWebSockets().some(
+      (socket) =>
+        socket !== except &&
+        socket.readyState === WebSocket.OPEN &&
+        this.roleOf(socket) === "device",
+    );
+  }
 
   private notifyBrowsers(device: boolean) {
     const msg = JSON.stringify({ type: "peer", device });
-    for (const [s, role] of this.sockets) {
-      if (role === "browser" && s.readyState === WebSocket.OPEN) s.send(msg);
+    for (const socket of this.state.getWebSockets()) {
+      if (this.roleOf(socket) === "browser" && socket.readyState === WebSocket.OPEN)
+        socket.send(msg);
     }
   }
 
   async fetch(req: Request): Promise<Response> {
     if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket")
       return json({ error: "websocket required" }, 426);
-    const role: "device" | "browser" =
+    const role: SocketRole =
       req.headers.get("X-Pico2KVM-Role") === "device" ? "device" : "browser";
-    for (const [s, r] of this.sockets) {
-      if (r === role) {
-        this.sockets.delete(s);
-        try {
-          s.close(1000, "replaced");
-        } catch {}
-      }
+    for (const socket of this.state.getWebSockets()) {
+      if (this.roleOf(socket) === role) socket.close(1000, "replaced");
     }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-    server.accept();
-    this.sockets.set(server, role);
+    this.state.acceptWebSocket(server);
+    server.serializeAttachment({ role });
     if (role === "browser") {
-      const deviceOnline = [...this.sockets.values()].includes("device");
-      server.send(JSON.stringify({ type: "peer", device: deviceOnline }));
+      server.send(JSON.stringify({ type: "peer", device: this.hasDevice() }));
     } else {
       this.notifyBrowsers(true);
     }
-    server.addEventListener("message", (ev) => {
-      void (async () => {
-        let data: string | ArrayBuffer;
-        const raw = ev.data as unknown;
-        if (typeof raw === "string" || raw instanceof ArrayBuffer) {
-          data = raw;
-        } else if (raw instanceof Blob) {
-          data = await raw.arrayBuffer();
-        } else if (ArrayBuffer.isView(raw)) {
-          data = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
-        } else {
-          return;
-        }
-        const size =
-          typeof data === "string" ? encoder.encode(data).byteLength : data.byteLength;
-        if (size > MAX_FRAME) return server.close(1009, "frame too large");
-        for (const p of this.sockets.keys())
-          if (p !== server && p.readyState === WebSocket.OPEN) p.send(data);
-      })();
-    });
-    const clean = () => {
-      const r = this.sockets.get(server);
-      if (r === undefined) return;
-      this.sockets.delete(server);
-      if (r === "device") this.notifyBrowsers(false);
-    };
-    server.addEventListener("close", clean);
-    server.addEventListener("error", clean);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(socket: WebSocket, data: string | ArrayBuffer) {
+    const size = typeof data === "string" ? encoder.encode(data).byteLength : data.byteLength;
+    if (size > MAX_FRAME) return socket.close(1009, "frame too large");
+    for (const peer of this.state.getWebSockets()) {
+      if (peer !== socket && peer.readyState === WebSocket.OPEN) peer.send(data);
+    }
+  }
+
+  webSocketClose(socket: WebSocket) {
+    if (this.roleOf(socket) === "device") this.notifyBrowsers(this.hasDevice(socket));
+  }
+
+  webSocketError(socket: WebSocket, _error: unknown) {
+    socket.close(1011, "WebSocket error");
   }
 }
 

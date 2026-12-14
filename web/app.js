@@ -23,6 +23,7 @@ const setStatus = (t) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function setE2EReady(on) {
+  if (!on && e2eReady) sendGeneration++;
   e2eReady = on;
   $('control').classList.toggle('e2e-ready', on);
 }
@@ -99,13 +100,23 @@ function buildReport(mod, usages) {
 // Reports are encrypted and sent in order through a promise chain so that
 // seq numbers and wire order always match.
 let sendChain = Promise.resolve();
+let sendGeneration = 0;
 function queueSend(report) {
+  const targetWs = ws;
+  const targetSession = session;
+  const generation = sendGeneration;
   sendChain = sendChain
     .then(async () => {
-      if (!e2eReady || !session || !ws || ws.readyState !== WebSocket.OPEN)
-        return;
-      const frame = await session.encrypt(0, report); // dir 0 = browser->device
-      if (frame && ws && ws.readyState === WebSocket.OPEN) ws.send(frame);
+      if (
+        !e2eReady || !targetSession || !targetWs ||
+        ws !== targetWs || session !== targetSession ||
+        generation !== sendGeneration || targetWs.readyState !== WebSocket.OPEN
+      ) return;
+      const frame = await targetSession.encrypt(0, report); // dir 0 = browser->device
+      if (
+        frame && e2eReady && ws === targetWs && session === targetSession &&
+        generation === sendGeneration && targetWs.readyState === WebSocket.OPEN
+      ) targetWs.send(frame);
     })
     .catch(() => {});
 }
@@ -121,10 +132,25 @@ function sendRaw(mod, usage) {
 }
 
 function releaseAll() {
+  clearInterval(holdTimer);
+  holdTimer = 0;
   if (!mods && !pressed.length) return;
   mods = 0;
   pressed.length = 0;
   sendReport();
+}
+
+// A connected browser may stop producing input without closing its socket.
+// Repeating the current held report renews the device-side input lease.
+let holdTimer = 0;
+const HOLD_RENEW_MS = 500;
+function syncHoldTimer() {
+  if (mods || pressed.length) {
+    if (!holdTimer) holdTimer = setInterval(sendReport, HOLD_RENEW_MS);
+  } else if (holdTimer) {
+    clearInterval(holdTimer);
+    holdTimer = 0;
+  }
 }
 
 // --- 画面遷移 ---
@@ -174,6 +200,7 @@ $('login-form').onsubmit = async (e) => {
 };
 
 $('logout').onclick = async () => {
+  releaseAll();
   try {
     await fetch('/api/logout', { method: 'POST' });
   } catch {}
@@ -271,6 +298,10 @@ async function onWsMessage(ev) {
     }
     if (m.type === 'peer') {
       setStatus(m.device ? 'デバイス オンライン' : 'リレー接続済み・デバイス待ち');
+      if (!m.device) {
+        setE2EReady(false);
+        releaseAll();
+      }
       // The device resets its E2E state on every reconnect, so a session we
       // hold is dead: re-handshake. Skip while a key-req is already in
       // flight (a second one would invalidate the hello now in transit).
@@ -316,7 +347,9 @@ $('connect').onclick = () => {
   ws.onmessage = (ev) => {
     void onWsMessage(ev);
   };
+  const connectedSocket = ws;
   ws.onclose = () => {
+    if (ws !== connectedSocket) return;
     setE2EReady(false);
     releaseAll();
     session = null;
@@ -357,6 +390,7 @@ capture.addEventListener('keydown', (e) => {
   if (mb !== undefined) {
     if (!(mods & mb)) {
       mods |= mb;
+      syncHoldTimer();
       sendReport();
     }
     return;
@@ -364,6 +398,7 @@ capture.addEventListener('keydown', (e) => {
   const u = KEY_USAGE[e.code];
   if (u !== undefined && !pressed.includes(u)) {
     pressed.push(u);
+    syncHoldTimer();
     sendReport();
   }
 });
@@ -373,6 +408,7 @@ capture.addEventListener('keyup', (e) => {
   if (mb !== undefined) {
     if (mods & mb) {
       mods &= ~mb;
+      syncHoldTimer();
       sendReport();
     }
     return;
@@ -381,10 +417,16 @@ capture.addEventListener('keyup', (e) => {
   const i = u === undefined ? -1 : pressed.indexOf(u);
   if (i >= 0) {
     pressed.splice(i, 1);
+    syncHoldTimer();
     sendReport();
   }
 });
 capture.addEventListener('blur', releaseAll);
+window.addEventListener('blur', releaseAll);
+window.addEventListener('pagehide', releaseAll);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || document.visibilityState === 'hidden') releaseAll();
+});
 
 // --- ボタン ---
 

@@ -18,6 +18,9 @@ jobs:
       - name: E2E protocol simulation
         working-directory: worker
         run: node scripts/e2e-sim.mjs
+      - name: Browser input regression tests
+        working-directory: worker
+        run: node --test scripts/web-input.test.mjs
 
   firmware:
     runs-on: ubuntu-latest

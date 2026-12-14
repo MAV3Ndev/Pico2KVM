@@ -39,8 +39,12 @@ int main(void) {
     if (wifi_ok) ws_client_poll();
 
     uint8_t modifier, keys[6];
-    while (tud_hid_ready() && ws_client_pop_report(&modifier, keys))
-      tud_hid_keyboard_report(0, modifier, keys);
+    ws_client_report_lock();
+    while (tud_hid_ready() && ws_client_peek_report(&modifier, keys)) {
+      if (!tud_hid_keyboard_report(0, modifier, keys)) break;
+      ws_client_report_submitted();
+    }
+    ws_client_report_unlock();
 
     uint32_t now = to_ms_since_boot(get_absolute_time());
     bool wifi_up = false;

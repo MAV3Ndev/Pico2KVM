@@ -266,6 +266,10 @@ device.onmessage = async (ev) => {
 // out of scope here; pin verification is covered by e2e-sim)
 const browser = await connect(`${wsBase}/device/default`, { Cookie: sessionCookie });
 ok(true, 'browser ws connected');
+const peer = JSON.parse(
+  await browser.next((d) => typeof d === 'string' && d.includes('"peer"')),
+);
+ok(peer.type === 'peer' && peer.device, 'browser sees connected device');
 const nonce = randomBytes(16).toString('hex');
 browser.send(JSON.stringify({ type: 'key-req', nonce }));
 
@@ -338,8 +342,22 @@ for (let i = 0; i < 50 && !ping; i++) {
 }
 ok(!!ping, 'browser decrypted device->browser frame through relay');
 
-browser.close();
 device.close();
+let deviceOffline = false;
+for (let i = 0; i < 50 && !deviceOffline; i++) {
+  deviceOffline = browserMsgs.some((d) => {
+    if (typeof d !== 'string') return false;
+    try {
+      const msg = JSON.parse(d);
+      return msg.type === 'peer' && msg.device === false;
+    } catch {
+      return false;
+    }
+  });
+  if (!deviceOffline) await sleep(100);
+}
+ok(deviceOffline, 'browser sees device disconnect');
+browser.close();
 await sleep(200);
 console.log(failures ? `${failures} FAILURES` : 'ALL PASS');
 process.exit(failures ? 1 : 0);

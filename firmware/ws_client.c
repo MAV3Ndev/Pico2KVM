@@ -10,6 +10,7 @@
 #include "ws_frame.h"
 #include "e2e.h"
 #include "config.h"
+#include "input_queue.h"
 
 #include "pico/cyw43_arch.h"
 #include "pico/rand.h"
@@ -47,6 +48,7 @@ mbedtls_ms_time_t mbedtls_ms_time(void) {
 #define WS_RING_CAP 16
 #define WS_PING_MS 20000
 #define WS_RX_TIMEOUT_MS 60000
+#define WS_INPUT_LEASE_MS 1500
 #define WS_HS_TIMEOUT_MS 15000
 #define WS_BACKOFF_INIT_MS 2000
 #define WS_BACKOFF_MAX_MS 30000
@@ -76,11 +78,8 @@ static uint32_t ws_last_ping_ms;
 static uint32_t ws_hs_start_ms;
 static bool ws_was_open;
 
-static struct {
-  uint8_t modifier;
-  uint8_t keys[6];
-} ws_ring[WS_RING_CAP];
-static volatile uint8_t ws_ring_head, ws_ring_tail;
+static input_queue_t ws_ring;
+static input_lease_t ws_input_lease;
 
 /* Expected Sec-WebSocket-Accept value for the key we last sent
  * (base64(SHA1(key || GUID)), 28 chars). */
@@ -113,27 +112,23 @@ static bool wifi_link_up(void) {
 }
 
 static void ring_push(uint8_t modifier, const uint8_t keys[6]) {
-  uint8_t next = (uint8_t)((ws_ring_head + 1) % WS_RING_CAP);
-  if (next == ws_ring_tail) return; /* full: drop */
-  ws_ring[ws_ring_head].modifier = modifier;
-  memcpy(ws_ring[ws_ring_head].keys, keys, 6);
-  __asm volatile("dmb" ::: "memory");
-  ws_ring_head = next;
+  (void)input_queue_push(&ws_ring, modifier, keys);
 }
 
 static void ring_push_release_all(void) {
-  static const uint8_t zeros[6];
-  ring_push(0, zeros);
+  input_queue_release(&ws_ring);
+  ws_input_lease.active = false;
 }
 
-bool ws_client_pop_report(uint8_t *modifier, uint8_t keys[6]) {
-  if (ws_ring_tail == ws_ring_head) return false;
-  *modifier = ws_ring[ws_ring_tail].modifier;
-  memcpy(keys, ws_ring[ws_ring_tail].keys, 6);
-  __asm volatile("dmb" ::: "memory");
-  ws_ring_tail = (uint8_t)((ws_ring_tail + 1) % WS_RING_CAP);
-  return true;
+void ws_client_report_lock(void) { cyw43_arch_lwip_begin(); }
+
+void ws_client_report_unlock(void) { cyw43_arch_lwip_end(); }
+
+bool ws_client_peek_report(uint8_t *modifier, uint8_t keys[6]) {
+  return input_queue_peek(&ws_ring, modifier, keys);
 }
+
+void ws_client_report_submitted(void) { input_queue_drop(&ws_ring); }
 
 bool ws_client_connected(void) {
   return ws_state == WS_OPEN;
@@ -359,8 +354,13 @@ static void ws_handle_frame(const ws_frame_t *f) {
     if (f->payload_len >= 1 && payload[0] == 0x02) {
       uint8_t modifier, keys[6];
       if (e2e_decrypt_report(payload, (size_t)f->payload_len, &modifier,
-                             keys))
+                             keys)) {
+        bool active = modifier != 0;
+        for (size_t i = 0; i < sizeof keys; ++i) active |= keys[i] != 0;
+        ws_input_lease.last_input_ms = now_ms();
+        ws_input_lease.active = active;
         ring_push(modifier, keys);
+      }
     }
     /* plaintext 0x01 reports are dropped: downgrade prevention */
     break;
@@ -369,6 +369,8 @@ static void ws_handle_frame(const ws_frame_t *f) {
     if (act == E2E_ACT_HELLO) {
       ws_send_hello(); /* key-req */
     } else if (act == E2E_ACT_READY) {
+      /* A new authenticated session must not inherit queued reports. */
+      ring_push_release_all();
       /* session key (re)established: send encrypted {"type":"ready"} */
       static const char ready_msg[] = "{\"type\":\"ready\"}";
       uint8_t frame[64];
@@ -448,6 +450,7 @@ static void ws_handshake_input(void) {
   ws_was_open = true;
   ws_backoff_ms = WS_BACKOFF_INIT_MS;
   ws_last_rx_ms = ws_last_ping_ms = now_ms();
+  ring_push_release_all(); /* a new transport session starts neutral */
   printf("ws: open\n");
   /* No unsolicited hello: it must be signed over the browser's nonce, so
    * it can only be built in response to a key-req. */
@@ -536,6 +539,8 @@ void ws_client_init(void) {
   cyw43_arch_lwip_end();
   ws_state = WS_IDLE;
   ws_next_try_ms = now_ms();
+  input_queue_init(&ws_ring);
+  memset(&ws_input_lease, 0, sizeof ws_input_lease);
   ring_push_release_all();
 }
 
@@ -556,6 +561,10 @@ void ws_client_poll(void) {
     if ((int32_t)(now - ws_next_try_ms) >= 0) ws_state = WS_IDLE;
     break;
   case WS_OPEN:
+    if (input_lease_update(&ws_input_lease, now, WS_INPUT_LEASE_MS)) {
+      printf("ws: input lease expired\n");
+      ring_push_release_all();
+    }
     if ((int32_t)(now - ws_last_rx_ms) > WS_RX_TIMEOUT_MS) {
       printf("ws: rx timeout\n");
       ws_to_backoff();
